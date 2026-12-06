@@ -182,6 +182,7 @@ pub struct Kiorg {
     pub terminal_ctx: Option<terminal::TerminalContext>,
     pub notify_fs_change: Arc<AtomicBool>,
     pub fs_watcher: notify::RecommendedWatcher,
+    watched_path: Option<PathBuf>,
     // Track files that are currently being opened
     pub files_being_opened: HashMap<PathBuf, Arc<AtomicBool>>,
     // Async notification system for background operations
@@ -373,6 +374,7 @@ impl Kiorg {
             notify_fs_change,
             scroll_left_panel: false,
             fs_watcher,
+            watched_path: Some(initial_path),
             visit_history,
             history_saver,
             dragged_file: None,
@@ -515,7 +517,29 @@ impl Kiorg {
         })
     }
 
+    fn sync_fs_watcher(&mut self) {
+        let current_path = self.tab_manager.current_tab_ref().current_path.clone();
+        if self.watched_path.as_ref() == Some(&current_path) {
+            return;
+        }
+        if let Some(prev) = self.watched_path.take() {
+            let _ = self.fs_watcher.unwatch(prev.as_path());
+        }
+        match self
+            .fs_watcher
+            .watch(current_path.as_path(), RecursiveMode::NonRecursive)
+        {
+            Ok(()) => {
+                self.watched_path = Some(current_path);
+            }
+            Err(e) => {
+                self.notify_error(format!("Failed to watch directory: {e}"));
+            }
+        }
+    }
+
     pub fn refresh_entries(&mut self) {
+        self.sync_fs_watcher();
         self.tab_manager.refresh_entries();
         // tab_manager.refresh_entries() will refresh both parent and current directory entries
         // so always refocus left panel after refresh
@@ -830,14 +854,6 @@ impl Kiorg {
         self.search_bar.close();
         // Reset filter when closing search bar
         tab.update_filtered_cache(&None, false, false);
-
-        // Watch the new directory
-        if let Err(e) = self
-            .fs_watcher
-            .watch(tab.current_path.as_path(), RecursiveMode::NonRecursive)
-        {
-            self.notify_error(format!("Failed to watch directory: {e}"));
-        }
 
         self.refresh_entries();
     }

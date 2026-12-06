@@ -405,11 +405,8 @@ impl std::fmt::Debug for MeshMeta {
 pub enum PreviewContent {
     /// Text content to be displayed
     Text(String),
-    /// Syntax highlighted text content with language specification
-    HighlightedCode {
-        content: String,
-        language: &'static str,
-    },
+    /// Pre-computed syntax highlighted code layout job
+    HighlightedCode(Arc<egui::text::LayoutJob>),
     /// Plugin-generated preview content
     PluginPreview { components: Vec<RenderedComponent> },
     /// Image content with metadata
@@ -714,6 +711,37 @@ pub struct CachedImageMeta {
     pub uri: Option<String>,
 }
 
+impl CachedImageMeta {
+    /// Returns true if the cached image was downscaled below `available_width`
+    /// while the original image had higher resolution.
+    #[must_use]
+    pub fn is_undersized_for_width(&self, available_width: f32) -> bool {
+        let Some(bytes) = self.cache_bytes.as_deref() else {
+            return false;
+        };
+        let target_width = available_width as u32;
+        if target_width == 0 {
+            return false;
+        }
+        let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+        else {
+            return false;
+        };
+        let Ok((cached_width, _)) = reader.into_dimensions() else {
+            return false;
+        };
+        if cached_width.saturating_add(1) >= target_width {
+            return false;
+        }
+        let original_width = self
+            .metadata
+            .get(metadata::IMG_DIMENSIONS)
+            .and_then(|s| s.split('x').next())
+            .and_then(|w| w.parse::<u32>().ok());
+        original_width.is_some_and(|orig_w| orig_w > cached_width)
+    }
+}
+
 #[derive(Archive, Deserialize, Serialize, CheckBytes)]
 pub struct CachedRenderedImageComponent {
     pub uid: String,
@@ -960,5 +988,58 @@ impl CachedPreviewContent {
                 Ok(PreviewContent::Ebook(ebook_meta))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_cached_image(
+        cached_w: u32,
+        cached_h: u32,
+        orig_w: u32,
+        orig_h: u32,
+    ) -> CachedImageMeta {
+        let img = image::RgbaImage::new(cached_w, cached_h);
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        let mut meta = HashMap::new();
+        meta.insert(
+            metadata::IMG_DIMENSIONS.to_string(),
+            format!("{orig_w}x{orig_h} pixels"),
+        );
+
+        CachedImageMeta {
+            title: "test.png".to_string(),
+            metadata: meta,
+            exif_data: None,
+            cache_bytes: Some(png_bytes),
+            uri: None,
+        }
+    }
+
+    #[test]
+    fn test_cached_image_undersized_detection() {
+        // Cached at 300px from a 1000px original: undersized for a 600px viewport, OK for 300px
+        let downscaled = make_cached_image(300, 200, 1000, 667);
+        assert!(downscaled.is_undersized_for_width(600.0));
+        assert!(!downscaled.is_undersized_for_width(300.0));
+        assert!(!downscaled.is_undersized_for_width(200.0));
+
+        // 1px rounding difference (e.g., 599px cached for a 600px viewport) should still hit cache
+        let rounded = make_cached_image(599, 337, 1920, 1080);
+        assert!(!rounded.is_undersized_for_width(600.0));
+        assert!(rounded.is_undersized_for_width(601.0));
+
+        // Cached at original 200px: never undersized even for a 600px viewport
+        let full_res_small = make_cached_image(200, 200, 200, 200);
+        assert!(!full_res_small.is_undersized_for_width(600.0));
     }
 }
